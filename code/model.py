@@ -76,15 +76,24 @@ def build_autoencoder(image_size=IMAGE_SIZE):
     return autoencoder, encoder
 
 
-def build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM):
+def _bottleneck(x, units, leaky, name, reg=None):
+    """Dense bottleneck. leaky=True uses LeakyReLU(0.1): with only 4 units a
+    plain ReLU bottleneck can go entirely dead and pass zeros downstream."""
+    if not leaky:
+        return layers.Dense(units, activation="relu", name=name, kernel_regularizer=reg)(x)
+    x = layers.Dense(units, name=name, kernel_regularizer=reg)(x)
+    return layers.LeakyReLU(negative_slope=0.1, name=f"{name}_leaky")(x)
+
+
+def build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM, leaky=False):
     """FC layers on (lat, lon) -> embed_dim embedding."""
     inputs = layers.Input(shape=(geo_dim,), name="geo_input")
     x = layers.Dense(16, activation="relu")(inputs)
-    x = layers.Dense(embed_dim, activation="relu", name="geo_embedding")(x)
-    return inputs, x
+    return inputs, _bottleneck(x, embed_dim, leaky, "geo_embedding")
 
 
-def build_image_classifier_path(latent_shape, use_residual=True, l2_reg=1e-4, image_summary_dim=IMAGE_SUMMARY_DIM):
+def build_image_classifier_path(latent_shape, use_residual=True, l2_reg=1e-4, image_summary_dim=IMAGE_SUMMARY_DIM,
+                                leaky=False):
     """MobileNetv2-inspired stack operating on the encoder's spatial latent
     map -- real Conv2D/DepthwiseConv2D/pooling with spatial extent, unlike
     the degenerate 1x1-map version this replaces. Summarizes to a
@@ -108,8 +117,7 @@ def build_image_classifier_path(latent_shape, use_residual=True, l2_reg=1e-4, im
     x = layers.MaxPooling2D()(y)
     x = layers.Flatten()(x)
     x = layers.Dense(32, activation="relu", kernel_regularizer=reg)(x)
-    outputs = layers.Dense(image_summary_dim, activation="relu", name="image_summary", kernel_regularizer=reg)(x)
-    return latent_input, outputs
+    return latent_input, _bottleneck(x, image_summary_dim, leaky, "image_summary", reg)
 
 
 def build_classifier_head(fusion_dim=FUSION_EMBED_DIM, num_classes=1, dropout_rate=0.3, l2_reg=1e-4):
@@ -129,8 +137,27 @@ def build_classifier_head(fusion_dim=FUSION_EMBED_DIM, num_classes=1, dropout_ra
     return fused_input, outputs
 
 
+def _attach_geo_and_head(image_summary_out, image_summary_dim, num_classes, dropout_rate, l2_reg, use_geo,
+                         leaky=False):
+    """Fuse the image summary with the geolocation embedding (use_geo=True)
+    or pass it alone (use_geo=False, the image-only ablation: no geo input,
+    no geo branch, image summary width unchanged), then the classifier head.
+    Returns (extra_inputs, outputs); extra_inputs is [geo_input] or []."""
+    if use_geo:
+        geo_input, geo_embedding = build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM, leaky=leaky)
+        fused = layers.Concatenate(name="fusion")([image_summary_out, geo_embedding])
+        fusion_dim, extra_inputs = image_summary_dim + GEO_EMBED_DIM, [geo_input]
+    else:
+        fused, fusion_dim, extra_inputs = image_summary_out, image_summary_dim, []
+    head_input, head_output = build_classifier_head(
+        fusion_dim=fusion_dim, num_classes=num_classes, dropout_rate=dropout_rate, l2_reg=l2_reg,
+    )
+    head_model = models.Model(head_input, head_output, name="classifier_head")
+    return extra_inputs, head_model(fused)
+
+
 def build_full_model(image_size=IMAGE_SIZE, num_classes=1, use_residual=True,
-                      dropout_rate=0.3, l2_reg=1e-4, image_summary_dim=None):
+                      dropout_rate=0.3, l2_reg=1e-4, image_summary_dim=None, use_geo=True):
     """End-to-end model: image encoder -> MobileNet-inspired spatial stack ->
     image summary; geo branch -> 4-D geo embedding; concat -> fused
     representation -> classifier head.
@@ -146,6 +173,10 @@ def build_full_model(image_size=IMAGE_SIZE, num_classes=1, use_residual=True,
     loss function, which is the signature of a capacity ceiling rather
     than an optimization problem. Pass image_summary_dim explicitly to
     override either default.
+
+    The image-summary and geo-embedding bottlenecks use LeakyReLU(0.1): with
+    plain ReLU all 4 units could die at initialization for some seeds, leaving
+    the image branch outputting zeros (image-only model at chance level).
     """
     if image_summary_dim is None:
         image_summary_dim = IMAGE_SUMMARY_DIM if num_classes == 1 else 16
@@ -154,27 +185,19 @@ def build_full_model(image_size=IMAGE_SIZE, num_classes=1, use_residual=True,
     latent_shape = image_latent_map.shape[1:]
 
     classifier_path_input, image_summary = build_image_classifier_path(
-        latent_shape, use_residual=use_residual, l2_reg=l2_reg, image_summary_dim=image_summary_dim
+        latent_shape, use_residual=use_residual, l2_reg=l2_reg, image_summary_dim=image_summary_dim, leaky=True
     )
     classifier_path_model = models.Model(classifier_path_input, image_summary, name="mobilenet_inspired_path")
     image_summary_out = classifier_path_model(image_latent_map)
 
-    geo_input, geo_embedding = build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM)
-    fused = layers.Concatenate(name="fusion")([image_summary_out, geo_embedding])
-
-    fusion_dim = image_summary_dim + GEO_EMBED_DIM
-    head_input, head_output = build_classifier_head(
-        fusion_dim=fusion_dim, num_classes=num_classes, dropout_rate=dropout_rate, l2_reg=l2_reg,
-    )
-    head_model = models.Model(head_input, head_output, name="classifier_head")
-    outputs = head_model(fused)
-
-    return models.Model([image_input, geo_input], outputs, name="autoencoder_c_mobilenetv2")
+    extra_inputs, outputs = _attach_geo_and_head(
+        image_summary_out, image_summary_dim, num_classes, dropout_rate, l2_reg, use_geo, leaky=True)
+    return models.Model([image_input] + extra_inputs, outputs, name="autoencoder_c_mobilenetv2")
 
 
 def build_full_model_bitemporal(image_size=IMAGE_SIZE, num_classes=1, use_residual=True,
                                  dropout_rate=0.3, l2_reg=1e-4, image_summary_dim=None,
-                                 share_encoder=True, fusion_mode="concat"):
+                                 share_encoder=True, fusion_mode="concat", use_geo=True):
     """Bitemporal variant for Experiment F (EXPERIMENT_DESIGN.md): takes both
     a pre-disaster and a post-disaster image instead of a single post-disaster
     image, so the comparison against Zarski & Miszczak (2024)'s bitemporal
@@ -241,17 +264,9 @@ def build_full_model_bitemporal(image_size=IMAGE_SIZE, num_classes=1, use_residu
     classifier_path_model = models.Model(classifier_path_input, image_summary, name="mobilenet_inspired_path")
     image_summary_out = classifier_path_model(fused_latent)
 
-    geo_input, geo_embedding = build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM)
-    fused = layers.Concatenate(name="fusion")([image_summary_out, geo_embedding])
-
-    fusion_dim = image_summary_dim + GEO_EMBED_DIM
-    head_input, head_output = build_classifier_head(
-        fusion_dim=fusion_dim, num_classes=num_classes, dropout_rate=dropout_rate, l2_reg=l2_reg,
-    )
-    head_model = models.Model(head_input, head_output, name="classifier_head")
-    outputs = head_model(fused)
-
-    return models.Model([pre_input, post_input, geo_input], outputs, name="autoencoder_c_mobilenetv2_bitemporal")
+    extra_inputs, outputs = _attach_geo_and_head(
+        image_summary_out, image_summary_dim, num_classes, dropout_rate, l2_reg, use_geo)
+    return models.Model([pre_input, post_input] + extra_inputs, outputs, name="autoencoder_c_mobilenetv2_bitemporal")
 
 
 # Depths tapped for multi-stage fusion in build_full_model_bitemporal_pretrained,
@@ -276,7 +291,8 @@ MOBILENETV2_FUSION_STAGES = (
 def build_full_model_bitemporal_pretrained(image_size=IMAGE_SIZE, num_classes=1,
                                             dropout_rate=0.3, l2_reg=1e-4, image_summary_dim=None,
                                             share_backbone=False, fine_tune_backbone=False,
-                                            fusion_stages=MOBILENETV2_FUSION_STAGES):
+                                            fusion_stages=MOBILENETV2_FUSION_STAGES,
+                                            use_geo=True, pretrained=True):
     """Pretrained, multi-stage-fusion bitemporal variant: two ImageNet-pretrained
     MobileNetV2 backbones (one per pre-/post-disaster image), fused at several
     depths during feature extraction rather than once at the end.
@@ -293,7 +309,11 @@ def build_full_model_bitemporal_pretrained(image_size=IMAGE_SIZE, num_classes=1,
     vector; the four stage vectors are concatenated into one multi-scale
     summary and projected down to image_summary_dim, then fused with the
     geolocation embedding exactly as in build_full_model_bitemporal. The
-    downstream fusion head (build_classifier_head) is reused unchanged."""
+    downstream fusion head (build_classifier_head) is reused unchanged.
+
+    pretrained=False is the pretraining ablation: identical topology, random
+    initialization instead of ImageNet weights (pair with fine_tune_backbone=True,
+    since a frozen random backbone learns nothing)."""
     if image_summary_dim is None:
         image_summary_dim = IMAGE_SUMMARY_DIM if num_classes == 1 else 16
 
@@ -302,7 +322,7 @@ def build_full_model_bitemporal_pretrained(image_size=IMAGE_SIZE, num_classes=1,
 
     def _make_backbone(name):
         base = tf.keras.applications.MobileNetV2(
-            input_shape=image_size, include_top=False, weights="imagenet"
+            input_shape=image_size, include_top=False, weights="imagenet" if pretrained else None
         )
         base.trainable = fine_tune_backbone
         stage_outputs = [base.get_layer(stage_name).output for stage_name in fusion_stages]
@@ -331,17 +351,9 @@ def build_full_model_bitemporal_pretrained(image_size=IMAGE_SIZE, num_classes=1,
         image_summary_dim, activation="relu", kernel_regularizer=reg, name="multiscale_image_summary"
     )(x)
 
-    geo_input, geo_embedding = build_geo_branch(geo_dim=2, embed_dim=GEO_EMBED_DIM)
-    fused = layers.Concatenate(name="fusion")([image_summary_out, geo_embedding])
-
-    fusion_dim = image_summary_dim + GEO_EMBED_DIM
-    head_input, head_output = build_classifier_head(
-        fusion_dim=fusion_dim, num_classes=num_classes, dropout_rate=dropout_rate, l2_reg=l2_reg,
-    )
-    head_model = models.Model(head_input, head_output, name="classifier_head")
-    outputs = head_model(fused)
-
-    return models.Model([pre_input, post_input, geo_input], outputs, name="pretrained_multistage_bitemporal")
+    extra_inputs, outputs = _attach_geo_and_head(
+        image_summary_out, image_summary_dim, num_classes, dropout_rate, l2_reg, use_geo)
+    return models.Model([pre_input, post_input] + extra_inputs, outputs, name="pretrained_multistage_bitemporal")
 
 
 def _self_test():
@@ -437,7 +449,25 @@ def _self_test():
         f"got {n_trainable_pretrained:,} trainable of {n_params_pretrained:,} total"
     )
 
+    # image-only ablation: no geo input at all, and strictly fewer parameters
+    # (geo branch removed, head input narrower by GEO_EMBED_DIM).
+    nogeo_model = build_full_model(num_classes=1, use_geo=False)
+    assert len(nogeo_model.inputs) == 1, "use_geo=False must drop the geo input"
+    assert nogeo_model.predict(dummy_images, verbose=0).shape == (2, 1)
+    assert nogeo_model.count_params() < n_params_binary
+    nogeo_bt = build_full_model_bitemporal(num_classes=4, share_encoder=False, use_geo=False)
+    assert len(nogeo_bt.inputs) == 2
+    assert nogeo_bt.predict([dummy_pre, dummy_images], verbose=0).shape == (2, 4)
+    nogeo_pt = build_full_model_bitemporal_pretrained(num_classes=4, use_geo=False, fine_tune_backbone=True)
+    assert len(nogeo_pt.inputs) == 2
+    assert nogeo_pt.predict([dummy_pre, dummy_images], verbose=0).shape == (2, 4)
+
+    # pretraining ablation: same topology and parameter count, different weights
+    scratch_pt = build_full_model_bitemporal_pretrained(num_classes=4, pretrained=False, fine_tune_backbone=True)
+    assert scratch_pt.count_params() == n_params_pretrained, "pretrained=False must keep the topology"
+
     print(f"self-test OK -- latent map shape: {latent.shape}, binary params: {n_params_binary:,}, "
+          f"image-only binary params: {nogeo_model.count_params():,}, "
           f"severity params: {n_params_severity:,}, bitemporal severity params: {n_params_bitemporal:,}, "
           f"unshared bitemporal params: {n_params_unshared:,}, "
           f"pretrained multistage params: {n_params_pretrained:,} ({n_trainable_pretrained:,} trainable)")

@@ -5,6 +5,14 @@
 # meant to be committed.
 *
 
+# Credentials: never commit, even inside allowed folders
+.kaggle*/
+**/kaggle.json
+**/.kaggle/
+**/*token*
+**/*.env
+**/credentials*
+
 !.gitignore
 !README.md
 
@@ -13,3 +21,15 @@
 
 !kernels/
 !kernels/**
+kernels/rev/
+kernels/make_rev_kernels.py
+kernels/rev_runner.py
+kernels/smoke_revision/
+__pycache__/
+
+!requirements.txt
+
+!results/
+!results/revision/
+!results/revision/splits/
+!results/revision/splits/**

@@ -1,0 +1,59 @@
+\documentclass[border=2mm]{standalone}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\begin{document}
+\begin{tikzpicture}[
+  node distance=6mm and 10mm,
+  block/.style={rectangle, draw, rounded corners, fill=blue!6, align=center, minimum width=52mm, minimum height=8mm, inner sep=2pt, font=\small},
+  gblock/.style={rectangle, draw, rounded corners, fill=green!7, align=center, minimum width=38mm, minimum height=8mm, inner sep=2pt, font=\small},
+  io/.style={rectangle, draw, rounded corners, fill=gray!12, align=center, minimum height=8mm, inner sep=2pt, font=\small},
+  sum/.style={circle, draw, fill=orange!15, minimum size=6mm, inner sep=0pt, font=\small},
+  lab/.style={font=\footnotesize\itshape, text=black!70},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+]
+% image branch
+\node[io] (img) {Satellite image, $128\times128\times3$};
+\node[block, below=of img] (c1) {$3\times3$ convolution, 32 filters, ReLU\\$2\times2$ max pooling};
+\node[block, below=of c1] (c2) {$3\times3$ convolution, 64 filters, ReLU\\$2\times2$ max pooling};
+\node[block, below=of c2] (c3) {$3\times3$ convolution, 128 filters, ReLU\\feature map $32\times32\times128$};
+\node[block, below=9mm of c3] (m1) {$3\times3$ convolution, 128 filters\\batch normalization, ReLU};
+\node[block, below=of m1] (m2) {$3\times3$ depthwise convolution\\batch normalization, ReLU};
+\node[sum, below=of m2] (add) {$+$};
+\node[block, below=of add] (m3) {$2\times2$ max pooling, flatten\\fully connected, 32 units, ReLU};
+\node[block, below=of m3] (sumv) {Image summary, leaky ReLU\\4 units (binary) or 16 (four-class)};
+
+% geolocation branch
+\node[io, right=24mm of img] (geo) {Latitude, longitude\\(standardized)};
+\node[gblock, below=of geo] (g1) {Fully connected, 16 units\\ReLU};
+\node[gblock, below=of g1] (g2) {Geolocation embedding\\4 units, leaky ReLU};
+
+% fusion and head
+\node[sum, below=9mm of sumv, xshift=24mm] (cat) {$\oplus$};
+\node[block, below=of cat] (h1) {Fully connected, 16 units, ReLU\\dropout 0.3};
+\node[io, below=of h1] (out) {Sigmoid (binary) or 4-way softmax (four-class)};
+
+% group labels
+\node[lab, anchor=south west] at ($(c1.north west)+(0,0.5mm)$) {};
+\draw[densely dotted, black!50, rounded corners] ($(c1.north west)+(-2mm,2mm)$) rectangle ($(c3.south east)+(2mm,-2mm)$);
+\node[lab, anchor=north east, align=right] at ($(c1.north west)+(-3mm,1mm)$) {image\\encoder};
+\draw[densely dotted, black!50, rounded corners] ($(m1.north west)+(-2mm,2mm)$) rectangle ($(sumv.south east)+(2mm,-2mm)$);
+\node[lab, anchor=north east, align=right] at ($(m1.north west)+(-3mm,1mm)$) {MobileNetV2-\\inspired path};
+
+% arrows
+\draw[arr] (img) -- (c1);
+\draw[arr] (c1) -- (c2);
+\draw[arr] (c2) -- (c3);
+\draw[arr] (c3) -- (m1);
+\draw[arr] (m1) -- (m2);
+\draw[arr] (m2) -- (add);
+\draw[arr] (m1.east) -- ++(6mm,0) |- node[pos=0.25, right, font=\scriptsize] {residual} (add.east);
+\draw[arr] (add) -- (m3);
+\draw[arr] (m3) -- (sumv);
+\draw[arr] (geo) -- (g1);
+\draw[arr] (g1) -- (g2);
+\draw[arr] (sumv.south) |- (cat.west);
+\draw[arr] (g2.south) |- ($(cat.north)+(0,4mm)$) -- (cat.north);
+\draw[arr] (cat) -- (h1);
+\draw[arr] (h1) -- (out);
+\end{tikzpicture}
+\end{document}
