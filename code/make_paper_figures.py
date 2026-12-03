@@ -96,11 +96,12 @@ def fig_bitemporal(out):
     models = [("Pretrained multi-stage", "Multi-stage, pretrained", BLUE),
               ("Pretrained multi-stage, image-only", "  image only", BLUE),
               ("Multi-stage, random init", "  random initialization", BLUE),
+              ("Pretrained multi-stage, no augmentation", "  no augmentation", BLUE),
               ("Lightweight bitemporal", "Lightweight", AQUA),
               ("Lightweight bitemporal, image-only", "  image only", AQUA),
               ("Fuse_HV retrained (22 h budget)", "Fuse_HV, 22 h", ORANGE),
               ("Fuse_HV retrained (release recipe)", "Fuse_HV, release schedule", ORANGE)]
-    fig, axes = plt.subplots(1, 2, figsize=(W, 2.3), sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(W, 2.55), sharey=True)
     y = np.arange(len(models))[::-1]
     for ax, test_set, title in zip(axes, ("test", "test_hurricanes"), ("All events", "Hurricane buildings")):
         for yi, (m, _, c) in zip(y, models):
