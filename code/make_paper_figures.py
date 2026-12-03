@@ -94,11 +94,11 @@ def fig_partition(out):
 # ---------------------------------------------------------------- bitemporal comparison
 def fig_bitemporal(out):
     models = [("Pretrained multi-stage", "Multi-stage, pretrained", BLUE),
-              ("Pretrained multi-stage, image-only", "  image only", BLUE),
-              ("Multi-stage, random init", "  random initialization", BLUE),
-              ("Pretrained multi-stage, no augmentation", "  no augmentation", BLUE),
+              ("Pretrained multi-stage, image-only", "Multi-stage, image only", BLUE),
+              ("Multi-stage, random init", "Multi-stage, random init.", BLUE),
+              ("Pretrained multi-stage, no augmentation", "Multi-stage, no augmentation", BLUE),
               ("Lightweight bitemporal", "Lightweight", AQUA),
-              ("Lightweight bitemporal, image-only", "  image only", AQUA),
+              ("Lightweight bitemporal, image-only", "Lightweight, image only", AQUA),
               ("Fuse_HV retrained (22 h budget)", "Fuse_HV, 22 h", ORANGE),
               ("Fuse_HV retrained (release recipe)", "Fuse_HV, release schedule", ORANGE)]
     fig, axes = plt.subplots(1, 2, figsize=(W, 2.55), sharey=True)
@@ -240,7 +240,7 @@ def fig_gradcam(out):
     a1.set_ylabel("Empty maps (%)")
     a1.set_ylim(0, 100)
     a1.set_title("Maps with no positive value")
-    for k, (g, lab, c) in enumerate([("all", "All test images", GRAY), ("true_damage", "Damaged", ORANGE),
+    for k, (g, lab, c) in enumerate([("all", "All non-empty maps", GRAY), ("true_damage", "Damaged", ORANGE),
                                      ("true_no_damage", "Undamaged", BLUE)]):
         v = [gc[s_][g]["hits"] / (gc[s_][g]["n"] - gc[s_][g]["empty_maps"]) * 100 for s_ in SEEDS]
         a2.bar(x + (k - 1) * 0.26, v, 0.24, color=c, label=lab, edgecolor="white", linewidth=0.6, zorder=2)
@@ -310,8 +310,8 @@ def fig_latency(out):
         ms = lat[lk]["median_ms"]
         ax.errorbar(ms, v.mean(), yerr=v.std(ddof=1), fmt="o", ms=4.5, color=c, mec="white", mew=0.6,
                     ecolor=c, elinewidth=0.7, capsize=1.5, zorder=3)
-        ax.annotate(lab, (ms, v.mean()), xytext=(4, -3 if lab != "image only" else -8), textcoords="offset points",
-                    fontsize=6.5, color=INK)
+        off, ha = {"image only": ((4, -8), "left"), "MobileNetV2": ((-3, -10), "right")}.get(lab, ((4, -3), "left"))
+        ax.annotate(lab, (ms, v.mean()), xytext=off, textcoords="offset points", fontsize=6.5, color=INK, ha=ha)
     ax.set_xscale("log")
     ax.set_xticks([1, 2, 5, 10, 20], ["1", "2", "5", "10", "20"])
     ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
