@@ -1,6 +1,6 @@
-# Leakage-aware evaluation of building damage assessment models
+# Multimodal post-hurricane damage assessment with a controlled bitemporal fusion comparison
 
-Code for "Leakage-aware controlled evaluation of geolocation, pretraining and multi-stage fusion for satellite-based building damage assessment" (Jolly, Sharma, Pandey, Shinde, Raghtate, Singh, Chakraborty).
+Code for "Multimodal Post-Hurricane Damage Assessment with a Controlled Bitemporal Fusion Comparison" (Jolly, Sharma, Pandey, Shinde, Raghtate, Singh, Chakraborty).
 
 **Status**: major revision for Scientific Reports (submission c05a0f09), December 2026.
 

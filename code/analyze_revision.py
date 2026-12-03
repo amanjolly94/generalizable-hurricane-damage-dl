@@ -36,6 +36,7 @@ MAIN_COST = 3
 MODELS = [
     ("xview_tile", "Pretrained multi-stage", "pt_tile_s{s}", None),
     ("xview_tile", "Pretrained multi-stage, image-only", "pt_tile_nogeo_s{s}", None),
+    ("xview_tile", "Pretrained multi-stage, no augmentation", "pt_tile_noaug_s{s}", None),
     ("xview_tile", "Multi-stage, random init", "scratch_tile_s{s}", None),
     ("xview_tile", "Lightweight bitemporal", "lw_tile_s{s}", None),
     ("xview_tile", "Lightweight bitemporal, image-only", "lw_tile_nogeo_s{s}", None),
@@ -59,6 +60,8 @@ MODELS = [
 COMPARISONS = [  # (group, model A, model B): A - B on identical buildings
     ("xview_tile", "Pretrained multi-stage", "Fuse_HV retrained (11 h budget)"),
     ("xview_tile", "Pretrained multi-stage", "Fuse_HV retrained (22 h budget)"),
+    ("xview_tile", "Pretrained multi-stage, no augmentation", "Fuse_HV retrained (22 h budget)"),
+    ("xview_tile", "Pretrained multi-stage", "Pretrained multi-stage, no augmentation"),
     ("xview_tile", "Multi-stage, random init", "Fuse_HV retrained (22 h budget)"),
     ("xview_tile", "Fuse_HV retrained (22 h budget)", "Fuse_HV retrained (11 h budget)"),
     ("xview_tile", "Pretrained multi-stage", "Fuse_HV retrained (release recipe)"),
