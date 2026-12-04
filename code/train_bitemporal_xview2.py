@@ -45,7 +45,9 @@ from train import (
     evaluate_severity,
     compute_flops,
     measure_latency,
+    xbd_tile_of,
 )
+import splits as splitlib
 
 
 def load_bitemporal_xbd_samples(roots):
@@ -75,10 +77,27 @@ def load_bitemporal_xbd_samples(roots):
                     pre_path, post_path,
                     float(row["lat"]), float(row["lon"]),
                     int(row["severity_label"]),
+                    row.get("disaster", ""),
+                    row.get("source_image") or xbd_tile_of(post_path),
                 ))
                 n_root += 1
         print(f"loaded {n_root} samples from {root}")
-    return samples
+    # sorted by post-image path: identical order (hence identical split for a
+    # given seed) in every script that loads this data, including the
+    # comparator retraining in train_fuse_hv.py
+    return sorted(samples, key=lambda s: s[1])
+
+
+def save_bitemporal_predictions(path, samples, idx, y_true, probs):
+    """Per-building class probabilities keyed by post-image path, with the
+    disaster name and source tile, for paired tests, bootstrap intervals,
+    and per-disaster (e.g. hurricane-only) breakdowns."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["path", "disaster", "tile", "true_label"] + [f"pred_prob_{c}" for c in range(probs.shape[1])])
+        for i, j in enumerate(idx):
+            s = samples[j]
+            w.writerow([os.path.basename(s[1]), s[5], s[6], int(y_true[i])] + [float(p) for p in probs[i]])
 
 
 def _augment_pair(pre, post):
@@ -103,7 +122,7 @@ def _augment_pair(pre, post):
 
 def _make_dataset(samples, indices, geo_mean, geo_std, batch_size,
                    shuffle, image_size=IMAGE_SIZE, seed=42, augment=False,
-                   mobilenet_preprocessing=False):
+                   mobilenet_preprocessing=False, use_geo=True):
     """Builds a tf.data pipeline that decodes and resizes each pre/post image
     pair lazily, per batch, instead of materializing the whole split as a
     numpy array. Yields ((pre_image, post_image, geo), label) batches,
@@ -137,7 +156,7 @@ def _make_dataset(samples, indices, geo_mean, geo_std, batch_size,
         pre, post = _load_one(pre_path), _load_one(post_path)
         if augment:
             pre, post = _augment_pair(pre, post)
-        return (pre, post, geo), label
+        return ((pre, post, geo) if use_geo else (pre, post)), label
 
     ds = tf.data.Dataset.from_tensor_slices((pre_paths, post_paths, geos, labels))
     if shuffle:
@@ -147,21 +166,30 @@ def _make_dataset(samples, indices, geo_mean, geo_std, batch_size,
     return ds
 
 
-# Published comparator this experiment is measured against (Zarski &
-# Miszczak 2024, Table 7, ResNet50 dual-branch, xView2 column).
+# Published reference numbers (Zarski & Miszczak 2024, Table VII, xView2
+# test). Reference context only: their split, preprocessing and sample count
+# differ, so the controlled comparison is train_fuse_hv.py on this split.
 COMPARATOR = {
     "name": "Zarski & Miszczak (2024, IEEE Access)",
     "doi": "10.1109/ACCESS.2024.3459424",
-    "accuracy": 0.898,
-    "macro_f1": 0.720,
-    "dataset_note": "all 17 xView2 disaster types, 129,980 buildings, 74.9% majority class",
+    "ResNet50D": {"accuracy": 0.8977, "f1": 0.7199, "params_m": 47.02},
+    "Fuse_HV": {"accuracy": 0.8964, "f1": 0.7191, "params_m": 8.15},
+    "dataset_note": "Table II: 129,980 buildings in their training class counts, 74.93% no-damage; own random split",
 }
+
+
+def bitemporal_split(samples, seed, split_mode):
+    """Train/val/test indices; shared with train_fuse_hv.py so the comparator
+    is retrained and evaluated on exactly the same buildings."""
+    tiles = np.array([s[6] for s in samples])
+    return splitlib.make_split(len(samples), seed, mode=split_mode,
+                               groups=tiles if split_mode == "tile" else None)
 
 
 def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, batch_size=32,
         share_encoder=True, l2_reg=1e-4, fusion_mode="concat", augment=False,
         model_variant="lightweight", share_backbone=False, fine_tune_backbone=False,
-        learning_rate=1e-3, image_size=None):
+        learning_rate=1e-3, image_size=None, split_mode="random", use_geo=True, pretrained=True):
     """root: a single shard directory, or a list of shard directories (all
     of Experiment F's parallel preprocessing shards pooled into one dataset).
 
@@ -183,19 +211,22 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
         image_size = IMAGE_SIZE
     os.makedirs(out_dir, exist_ok=True)
     np.random.seed(seed)
+    tf.random.set_seed(seed)
 
     samples = load_bitemporal_xbd_samples(root)
     if max_samples:
         idx = np.random.choice(len(samples), size=min(max_samples, len(samples)), replace=False)
-        samples = [samples[i] for i in idx]
+        samples = [samples[i] for i in sorted(idx)]
     n = len(samples)
     print(f"loaded {n} bitemporal samples total")
 
-    perm = np.random.permutation(n)
-    split = int(n * 0.8)
-    train_idx_full, test_idx = perm[:split], perm[split:]
-    val_split = int(len(train_idx_full) * 0.9)
-    train_idx, val_idx = train_idx_full[:val_split], train_idx_full[val_split:]
+    train_idx, val_idx, test_idx = bitemporal_split(samples, seed, split_mode)
+    labels_all = np.array([s[4] for s in samples], dtype="int64")
+    tiles = np.array([s[6] for s in samples])
+    split_counts = splitlib.check_split(labels_all, train_idx, val_idx, test_idx, num_classes=4,
+                                        groups=tiles if split_mode == "tile" else None, name=split_mode)
+    keys = [os.path.basename(s[1]) for s in samples]
+    splitlib.save_split_ids(os.path.join(out_dir, "split_ids.json"), keys, train_idx, val_idx, test_idx)
 
     # Geo normalization stats from the training split only, to avoid leaking
     # test-set distribution into the model's input scaling.
@@ -206,20 +237,23 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
     mobilenet_preprocessing = (model_variant == "pretrained")
     train_ds = _make_dataset(samples, train_idx, geo_mean, geo_std, batch_size,
                               shuffle=True, seed=seed, augment=augment, image_size=image_size,
-                              mobilenet_preprocessing=mobilenet_preprocessing)
+                              mobilenet_preprocessing=mobilenet_preprocessing, use_geo=use_geo)
     val_ds = _make_dataset(samples, val_idx, geo_mean, geo_std, batch_size, shuffle=False,
-                            image_size=image_size, mobilenet_preprocessing=mobilenet_preprocessing)
+                            image_size=image_size, mobilenet_preprocessing=mobilenet_preprocessing,
+                            use_geo=use_geo)
     test_ds = _make_dataset(samples, test_idx, geo_mean, geo_std, batch_size, shuffle=False,
-                             image_size=image_size, mobilenet_preprocessing=mobilenet_preprocessing)
+                             image_size=image_size, mobilenet_preprocessing=mobilenet_preprocessing,
+                             use_geo=use_geo)
 
     if model_variant == "lightweight":
         model = build_full_model_bitemporal(num_classes=4, use_residual=True,
                                              share_encoder=share_encoder, l2_reg=l2_reg,
-                                             fusion_mode=fusion_mode)
+                                             fusion_mode=fusion_mode, use_geo=use_geo)
     elif model_variant == "pretrained":
         model = build_full_model_bitemporal_pretrained(
             num_classes=4, l2_reg=l2_reg, image_size=image_size,
             share_backbone=share_backbone, fine_tune_backbone=fine_tune_backbone,
+            use_geo=use_geo, pretrained=pretrained,
         )
     else:
         raise ValueError(f"unknown model_variant: {model_variant!r}")
@@ -240,15 +274,19 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
     )
     model.compile(optimizer=optimizer, loss=loss, metrics=["accuracy"])
 
-    model.fit(
+    history = model.fit(
         train_ds, validation_data=val_ds, epochs=epochs, verbose=2,
         callbacks=[lr_schedule, early_stopping],
     )
 
+    y_val_prob = model.predict(val_ds, verbose=0)
     y_pred_prob = model.predict(test_ds, verbose=0)
-    y_test = np.array([samples[i][4] for i in test_idx], dtype="int64")
+    y_test = labels_all[test_idx]
     metrics = evaluate_severity(y_test, y_pred_prob, num_classes=4)
     macro_f1 = float(np.mean([metrics["per_class"][c]["f1"] for c in range(4)]))
+    save_bitemporal_predictions(os.path.join(out_dir, "predictions_val.csv"), samples, val_idx,
+                                labels_all[val_idx], y_val_prob)
+    save_bitemporal_predictions(os.path.join(out_dir, "predictions.csv"), samples, test_idx, y_test, y_pred_prob)
 
     n_params = model.count_params()
     n_trainable = sum(int(np.prod(v.shape)) for v in model.trainable_weights)
@@ -256,7 +294,7 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
 
     # One real sample pair for latency timing, loaded directly (no need to
     # pull a whole batch through the tf.data pipeline just for this).
-    pre_path0, post_path0, lat0, lon0, _ = samples[test_idx[0]]
+    pre_path0, post_path0, lat0, lon0 = samples[test_idx[0]][:4]
     pre0_img = np.asarray(Image.open(pre_path0).convert("RGB").resize(image_size[:2], Image.BILINEAR), dtype="float32")
     post0_img = np.asarray(Image.open(post_path0).convert("RGB").resize(image_size[:2], Image.BILINEAR), dtype="float32")
     if mobilenet_preprocessing:
@@ -266,11 +304,18 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
         pre0 = pre0_img[None] / 255.0
         post0 = post0_img[None] / 255.0
     geo0 = ((np.array([[lat0, lon0]], dtype="float32") - geo_mean) / geo_std)
-    latency_s = measure_latency(model, [pre0, post0, geo0])
+    latency_s = measure_latency(model, [pre0, post0, geo0] if use_geo else [pre0, post0])
 
     result = {
-        "experiment": "F_bitemporal_full_xview2",
+        "experiment": "bitemporal_full_xview2",
         "model_variant": model_variant,
+        "seed": seed,
+        "split_mode": split_mode,
+        "use_geo": use_geo,
+        "pretrained": pretrained,
+        "split_counts": split_counts,
+        "test_split_hash": splitlib.split_hash(keys, test_idx),
+        "epochs_run": len(history.history["loss"]),
         "share_encoder": share_encoder,
         "l2_reg": l2_reg,
         "fusion_mode": fusion_mode,
@@ -291,10 +336,7 @@ def run(root, epochs, out_dir, max_samples=None, seed=42, use_focal_loss=True, b
         "n_trainable_params": int(n_trainable),
         "flops": flops,
         "latency_ms_per_image": latency_s * 1000,
-        "comparator": COMPARATOR,
-        "beats_comparator_accuracy": metrics["accuracy"] > COMPARATOR["accuracy"],
-        "beats_comparator_macro_f1": macro_f1 > COMPARATOR["macro_f1"],
-        "split_note": "Own 80/20 split; Zarski & Miszczak's exact split is not published, so this is not a split-identical reproduction.",
+        "published_reference": COMPARATOR,
     }
 
     with open(os.path.join(out_dir, "results.json"), "w") as f:
@@ -319,7 +361,9 @@ def _self_test():
             patches = os.path.join(root, "patches")
             os.makedirs(patches)
             rows = []
-            for i in range(15):
+            # 200 buildings per shard, 4 per tile: big enough that every split
+            # (val is ~8% of samples) contains all four classes.
+            for i in range(200):
                 pre_name = f"s{shard}_{i}_pre.png"
                 post_name = f"s{shard}_{i}_post.png"
                 Image.new("RGB", (32, 32), color=(i * 10 % 255, 0, 0)).save(os.path.join(patches, pre_name))
@@ -327,29 +371,46 @@ def _self_test():
                 rows.append({
                     "patch_filename": post_name, "pre_patch_filename": pre_name,
                     "lat": 30.0 + i * 0.01, "lon": -90.0 - i * 0.01, "severity_label": i % 4,
+                    "disaster": "hurricane-x" if i % 2 else "fire-y", "source_image": f"s{shard}_tile{i // 4}",
                 })
             with open(os.path.join(root, "metadata.csv"), "w", newline="", encoding="utf-8") as f:
-                w = _csv.DictWriter(f, fieldnames=["patch_filename", "pre_patch_filename", "lat", "lon", "severity_label"])
+                w = _csv.DictWriter(f, fieldnames=["patch_filename", "pre_patch_filename", "lat", "lon",
+                                                   "severity_label", "disaster", "source_image"])
                 w.writeheader()
                 w.writerows(rows)
             roots.append(root)
 
-        result = run(roots, epochs=1, out_dir=os.path.join(tmp, "out"), seed=1, batch_size=4)
-        assert result["n_samples"] == 30, f"expected 30 pooled samples across 2 shards, got {result['n_samples']}"
-        assert result["n_train"] + result["n_val"] + result["n_test"] == 30, "train/val/test split doesn't cover all samples"
+        result = run(roots, epochs=1, out_dir=os.path.join(tmp, "out"), seed=1, batch_size=16)
+        assert result["n_samples"] == 400, f"expected 400 pooled samples across 2 shards, got {result['n_samples']}"
+        assert result["n_train"] + result["n_val"] + result["n_test"] == 400, "train/val/test split doesn't cover all samples"
         assert 0.0 <= result["macro_f1"] <= 1.0, f"macro_f1 out of range: {result['macro_f1']}"
         assert os.path.exists(os.path.join(tmp, "out", "results.json"))
+        with open(os.path.join(tmp, "out", "predictions.csv"), encoding="utf-8") as f:
+            pred_rows = list(_csv.DictReader(f))
+        assert len(pred_rows) == result["n_test"] and pred_rows[0]["disaster"] in ("hurricane-x", "fire-y")
+
+        # tile split: no tile shared between splits (check_split asserts it), and
+        # the comparator script's shared split function must give the same test set
+        result_tile = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_tile"), seed=1, batch_size=16,
+                          split_mode="tile")
+        tile_test = bitemporal_split(load_bitemporal_xbd_samples(roots), 1, "tile")[2]
+        assert len(tile_test) == result_tile["n_test"]
+
+        # image-only ablation through the streaming pipeline
+        result_nogeo = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_nogeo"), seed=1, batch_size=16,
+                           use_geo=False, share_encoder=False)
+        assert result_nogeo["use_geo"] is False
 
         # augment=True must not crash the pipeline, and must still cover every sample.
-        result_aug = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_aug"), seed=1, batch_size=4, augment=True)
-        assert result_aug["n_samples"] == 30
+        result_aug = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_aug"), seed=1, batch_size=16, augment=True)
+        assert result_aug["n_samples"] == 400
         assert result_aug["augment"] is True
 
         # model_variant="pretrained" exercises the ImageNet-MobileNetV2 path,
         # including the [-1, 1] preprocessing switch -- must run end to end
         # without crashing on the mismatched preprocessing this rewrite guards against.
         result_pretrained = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_pretrained"),
-                                 seed=1, batch_size=4, model_variant="pretrained")
+                                 seed=1, batch_size=16, model_variant="pretrained")
         assert result_pretrained["model_variant"] == "pretrained"
         assert result_pretrained["n_trainable_params"] < result_pretrained["n_params"], (
             "pretrained variant should have most of its parameters frozen"
@@ -358,8 +419,14 @@ def _self_test():
         # image_size=(224,224,3) upscales the same 128x128 source patches --
         # must run end to end without shape errors at MobileNetV2's native resolution.
         result_224 = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_224"),
-                          seed=1, batch_size=4, model_variant="pretrained", image_size=(224, 224, 3))
+                          seed=1, batch_size=16, model_variant="pretrained", image_size=(224, 224, 3))
         assert result_224["image_size"] == [224, 224, 3]
+
+        # pretraining ablation: random init, fine-tuned, same topology
+        result_scratch = run(roots, epochs=1, out_dir=os.path.join(tmp, "out_scratch"), seed=1, batch_size=16,
+                             model_variant="pretrained", pretrained=False, fine_tune_backbone=True)
+        assert result_scratch["pretrained"] is False
+        assert result_scratch["n_params"] == result_pretrained["n_params"]
 
     # _augment_pair must apply the SAME transform to both images in a pair --
     # a flip applied to only one would break the pre/post correspondence.
@@ -406,6 +473,11 @@ if __name__ == "__main__":
                          help="Use a much smaller value (e.g. 1e-5) with --fine-tune-backbone to avoid destroying pretrained weights.")
     parser.add_argument("--image-size", type=int, default=None,
                          help="Square input resolution (e.g. 224 for MobileNetV2's native ImageNet resolution). Defaults to the source patch resolution (128).")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split", choices=["random", "tile"], default="random")
+    parser.add_argument("--no-geo", action="store_true", help="Image-only ablation (no geolocation branch).")
+    parser.add_argument("--no-pretrain", action="store_true",
+                         help="pretrained variant only: random init instead of ImageNet weights (use with --fine-tune-backbone).")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -415,7 +487,8 @@ if __name__ == "__main__":
         if not args.root:
             parser.error("--root is required unless --self-test is passed")
         image_size = (args.image_size, args.image_size, 3) if args.image_size else None
-        run(args.root, args.epochs, args.out_dir, args.max_samples,
+        run(args.root, args.epochs, args.out_dir, args.max_samples, seed=args.seed,
+            split_mode=args.split, use_geo=not args.no_geo, pretrained=not args.no_pretrain,
             use_focal_loss=not args.no_focal_loss, batch_size=args.batch_size,
             share_encoder=args.share_encoder, l2_reg=args.l2_reg, fusion_mode=args.fusion_mode,
             augment=args.augment, model_variant=args.model_variant,

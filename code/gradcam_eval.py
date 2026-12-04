@@ -1,25 +1,24 @@
 """
-Exp E: Grad-CAM attention maps for the trained binary model, plus a
-quantitative localization metric (pointing-game accuracy).
+Grad-CAM attention maps for a trained binary single-image model, scored with
+the pointing game.
 
-Grad-CAM target layer: the autoencoder encoder's spatial latent map
-("image_latent_map", 16x16x128) -- the last point in the network with
-meaningful spatial resolution, since every layer after it in the
-MobileNet-inspired path pools the map down further.
+Target layer: the encoder's spatial feature map ("image_latent_map",
+32x32x128 for a 128x128 input), the last layer with spatial resolution
+before the MobileNetV2-inspired path pools it.
 
-Pointing-game accuracy: for each test image, check whether the Grad-CAM
-heatmap's peak-activation pixel falls within the center 50% region of the
-crop. Every crop in this paper's datasets is built centered on one
-building (xbd_preprocess.py's bounding-box crop, and the Harvey dataset's
-existing per-building crops), so the center region is a reasonable
-location proxy in the absence of a finer per-building ground-truth mask.
-This is the standard pointing-game formulation (Zhang et al., 2018),
-adapted here to a coarse center-region target rather than a segmentation
-mask.
+Each map explains the model's predicted class (the damage score for images
+predicted as damaged, its complement otherwise). Pointing game: a map scores
+a hit when its maximum lies in the central region spanning the middle half
+of the crop in each dimension (25% of the crop's area). Every crop is
+centered on one building, so this region is a coarse location target; a map
+with no localization hits it 25% of the time. The hit rate is compared with
+0.25 by an exact binomial test.
 
-Run inside a Kaggle kernel with GPU enabled, dataset_sources including the
-Harvey dataset, and kernel_sources pointing at the Exp C training run
-(amanjolly1994/exp-c-harvey-train) for its saved model.keras.
+Images: every test building of the training run whose model is evaluated
+(read from that run's split_ids.json); geolocation is standardized with the
+statistics of that run's training buildings, as in training.
+
+    python gradcam_eval.py --run-dir <train.py output dir> --data-root <Harvey root> --out-dir <dir>
 """
 import argparse
 import json
@@ -28,72 +27,119 @@ import sys
 
 import numpy as np
 import tensorflow as tf
+from scipy.stats import binomtest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from train import load_harvey_samples, samples_to_arrays, normalize_geo
+from train import load_harvey_samples, samples_to_arrays, fit_geo_norm, split_groups
+import splits as splitlib
+
+TARGET_LAYER = "image_latent_map"
 
 
-def build_gradcam_model(model, target_layer_name="image_latent_map"):
-    """A model with the same inputs as `model`, outputting both the target
-    layer's activation and the final prediction, so both come from one
-    forward pass sharing the same computation graph."""
-    target_output = model.get_layer(target_layer_name).output
-    return tf.keras.Model(inputs=model.inputs, outputs=[target_output, model.output])
+def build_gradcam_model(model, target_layer_name=TARGET_LAYER):
+    """Same inputs as `model`; outputs the target activation and the input of the final sigmoid layer.
+
+    Grad-CAM uses the class score before the output activation (Selvaraju et al., 2017): gradients of a
+    saturated sigmoid probability vanish and give empty maps for confident predictions."""
+    def find(m, name):                                # the output layer sits inside the nested classifier_head model
+        for layer in m.layers:
+            if layer.name == name:
+                return layer
+            if hasattr(layer, "layers"):
+                hit = find(layer, name)
+                if hit is not None:
+                    return hit
+        return None
+
+    head = find(model, "binary_output")              # output layer name set in model.py
+    assert head is not None, [layer.name for layer in model.layers]
+    assert getattr(head.activation, "__name__", "") == "sigmoid", head.activation
+    head.activation = tf.keras.activations.linear   # the functional graph re-runs the layer, so the output becomes the logit
+    return tf.keras.Model(inputs=model.inputs, outputs=[model.get_layer(target_layer_name).output, model.output])
 
 
-def compute_gradcam_batch(grad_model, images, geos):
-    """Returns an (N, H, W) array of heatmaps in [0, 1], one per input."""
-    images = tf.constant(images, dtype=tf.float32)
-    geos = tf.constant(geos, dtype=tf.float32)
-
+def compute_gradcam_batch(grad_model, inputs):
+    """(N, H, W) heatmaps in [0, 1] for the predicted class, P(damage), and whether each raw map is empty."""
     with tf.GradientTape() as tape:
-        latent_map, preds = grad_model([images, geos])
-        tape.watch(latent_map)
-        loss = preds[:, 0]
-
-    grads = tape.gradient(loss, latent_map)
-    pooled_grads = tf.reduce_mean(grads, axis=(1, 2), keepdims=True)
-    weighted = latent_map * pooled_grads
-    heatmaps = tf.reduce_sum(weighted, axis=-1)
-    heatmaps = tf.nn.relu(heatmaps)
-    max_per_image = tf.reduce_max(heatmaps, axis=(1, 2), keepdims=True)
-    heatmaps = heatmaps / (max_per_image + 1e-8)
-    return heatmaps.numpy()
+        latent_map, logits = grad_model(inputs)
+        logit = logits[:, 0]
+        p = tf.sigmoid(logit)
+        score = tf.where(p >= 0.5, logit, -logit)  # predicted-class score before the sigmoid
+    grads = tape.gradient(score, latent_map)
+    weights = tf.reduce_mean(grads, axis=(1, 2), keepdims=True)
+    heatmaps = tf.nn.relu(tf.reduce_sum(latent_map * weights, axis=-1))
+    peak = tf.reduce_max(heatmaps, axis=(1, 2))
+    heatmaps = heatmaps / (peak[:, None, None] + 1e-8)
+    return heatmaps.numpy(), p.numpy(), (peak.numpy() <= 0)
 
 
 def pointing_game_hit(heatmap, center_fraction=0.5):
-    """True if the heatmap's argmax pixel falls within the center
-    center_fraction x center_fraction region of the map."""
+    """True if the heatmap's maximum lies in the central center_fraction x
+    center_fraction region (pixel centers inside [lo, hi))."""
     h, w = heatmap.shape
-    peak_y, peak_x = np.unravel_index(np.argmax(heatmap), heatmap.shape)
-    y0, y1 = h * (1 - center_fraction) / 2, h * (1 + center_fraction) / 2
-    x0, x1 = w * (1 - center_fraction) / 2, w * (1 + center_fraction) / 2
-    return y0 <= peak_y <= y1 and x0 <= peak_x <= x1
+    y, x = np.unravel_index(np.argmax(heatmap), heatmap.shape)
+    lo_y, hi_y = h * (1 - center_fraction) / 2, h * (1 + center_fraction) / 2
+    lo_x, hi_x = w * (1 - center_fraction) / 2, w * (1 + center_fraction) / 2
+    return bool(lo_y <= y + 0.5 < hi_y and lo_x <= x + 0.5 < hi_x)
 
 
-def run(model_path, data_root, out_dir, n_samples=200, batch_size=32, seed=42):
-    np.random.seed(seed)
-    model = tf.keras.models.load_model(model_path)
+def run(run_dir, data_root, out_dir, batch_size=32, examples=0):
+    model = tf.keras.models.load_model(os.path.join(run_dir, "model.keras"), compile=False)
     grad_model = build_gradcam_model(model)
+    split = json.load(open(os.path.join(run_dir, "split_ids.json"), encoding="utf-8"))
 
+    # rebuild the run's partition with the same function and seed (file names can repeat
+    # across label folders, so ids alone are ambiguous), then check it against split_ids.json
+    cfg = json.load(open(os.path.join(run_dir, "results.json"), encoding="utf-8"))
     samples = load_harvey_samples(data_root)
-    idx = np.random.choice(len(samples), size=min(n_samples, len(samples)), replace=False)
-    samples = [samples[i] for i in idx]
+    groups = split_groups("harvey", samples, cfg["split_mode"], cfg["block_deg"] or 0.05)
+    train_idx, _, test_idx = splitlib.make_split(len(samples), cfg["seed"], mode=cfg["split_mode"], groups=groups)
+    names = [os.path.basename(s[0]) for s in samples]
+    for part, idx in (("train", train_idx), ("test", test_idx)):
+        assert sorted(names[i] for i in idx) == split[part], f"rebuilt {part} set differs from split_ids.json"
 
-    images, geos, labels = samples_to_arrays(samples, num_classes=1)
-    geos = normalize_geo(geos)
+    _, train_geos, _ = samples_to_arrays([samples[i] for i in train_idx], num_classes=1)
+    geo_mean, geo_std = fit_geo_norm(train_geos)
+    images, geos, labels = samples_to_arrays([samples[i] for i in test_idx], num_classes=1)
+    geos = (geos - geo_mean) / geo_std
+    use_geo = len(model.inputs) == 2
 
-    hits = []
+    hits, probs, all_maps, empty = [], [], [], []
     for start in range(0, len(images), batch_size):
-        end = start + batch_size
-        heatmaps = compute_gradcam_batch(grad_model, images[start:end], geos[start:end])
-        hits.extend(pointing_game_hit(h) for h in heatmaps)
+        sl = slice(start, start + batch_size)
+        inputs = [images[sl], geos[sl]] if use_geo else images[sl]
+        maps, p, e = compute_gradcam_batch(grad_model, inputs)
+        hits.extend(pointing_game_hit(m) for m in maps)
+        probs.extend(p)
+        empty.extend(e)
+        if examples:
+            all_maps.extend(maps.astype("float16"))
+    hits, probs, empty = np.array(hits), np.array(probs), np.array(empty)
+    pred = (probs >= 0.5).astype(int)
+    assert abs((pred == labels).mean() - cfg["metrics"]["accuracy"]) < 1e-6, "predictions differ from the training run"
 
-    pointing_game_accuracy = float(np.mean(hits))
+    if examples:  # random correctly classified examples per class, drawn with the run seed
+        rng = np.random.default_rng(cfg["seed"])
+        pick = np.concatenate([rng.choice(np.flatnonzero((labels == c) & (pred == c)), examples, replace=False)
+                               for c in (1, 0)])
+        os.makedirs(out_dir, exist_ok=True)
+        np.savez_compressed(os.path.join(out_dir, "gradcam_examples.npz"), images=images[pick],
+                            maps=np.array(all_maps)[pick].astype("float32"), labels=labels[pick],
+                            probs=probs[pick], hits=hits[pick])
+
+    def summary(mask):
+        k, n = int(hits[mask].sum()), int(mask.sum())
+        return {"n": n, "hits": k, "pointing_game_accuracy": k / max(1, n),
+                "p_vs_chance": float(binomtest(k, n, 0.25).pvalue) if n else None,
+                "empty_maps": int(empty[mask].sum())}
+
     result = {
-        "n_samples": len(images),
-        "pointing_game_accuracy": pointing_game_accuracy,
-        "target_layer": "image_latent_map",
+        "run_dir": run_dir, "target_layer": TARGET_LAYER, "score": "pre-sigmoid logit of the predicted class",
+        "map_size": list(model.get_layer(TARGET_LAYER).output.shape[1:3]),
+        "test_accuracy": float((pred == labels).mean()),
+        "all": summary(np.ones(len(hits), bool)),
+        "true_damage": summary(labels == 1), "true_no_damage": summary(labels == 0),
+        "correct": summary(pred == labels), "incorrect": summary(pred != labels),
     }
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "gradcam_results.json"), "w") as f:
@@ -102,12 +148,28 @@ def run(model_path, data_root, out_dir, n_samples=200, batch_size=32, seed=42):
     return result
 
 
+def _self_test():
+    m = np.zeros((32, 32))
+    m[16, 16] = 1
+    assert pointing_game_hit(m)
+    m[16, 16], m[0, 0] = 0, 1
+    assert not pointing_game_hit(m)
+    # central region of a 32x32 map = rows/cols 8..23 -> exactly 25% of pixels
+    hits = sum(pointing_game_hit(np.eye(1, 1024, i).reshape(32, 32)) for i in range(1024))
+    assert hits == 256, hits
+    print("self-test OK")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-path", required=True)
-    parser.add_argument("--data-root", required=True)
-    parser.add_argument("--out-dir", default="/kaggle/working/exp_e_gradcam")
-    parser.add_argument("--n-samples", type=int, default=200)
+    parser.add_argument("--run-dir")
+    parser.add_argument("--data-root")
+    parser.add_argument("--out-dir", default="/kaggle/working/gradcam")
+    parser.add_argument("--examples", type=int, default=0,
+                        help="Also save this many random correctly classified examples per class with their maps.")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
-
-    run(args.model_path, args.data_root, args.out_dir, args.n_samples)
+    if args.self_test:
+        _self_test()
+    else:
+        run(args.run_dir, args.data_root, args.out_dir, examples=args.examples)
